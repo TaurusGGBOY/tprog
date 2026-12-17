@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tprog"
+version = "0.1.0"
+description = "Cross-agent continuous task progress & ETA tracker (CLI + TUI + Web SSE + Agent Skill)"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+  "rich>=13.0",
+]
+
+[project.scripts]
+tprog = "tprog.cli:main"
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/TaurusGGBOY/tprog"
+Repository = "https://github.com/TaurusGGBOY/tprog"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tprog = ["data/SKILL.md"]
