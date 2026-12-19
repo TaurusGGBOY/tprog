@@ -31,6 +31,9 @@ class SubtaskReporter:
         self.total = float(total)
         self.throttle_sec = float(throttle_sec)
         self._last_write_mono = 0.0
+        self._pending_done: float | None = None
+        self._pending_pct: float | None = None
+        self._pending_total: float | None = None
         self._pending_inc: float = 0.0
         self._pending_msg: str | None = None
         tprog.upsert_subtask(
@@ -55,7 +58,7 @@ class SubtaskReporter:
         msg: str | None = None,
         force: bool = False,
     ) -> bool:
-        """Update progress, throttling high-frequency writes while preserving increments."""
+        """Update progress, throttling high-frequency writes without losing updates."""
         if total is not None:
             self.total = float(total)
 
@@ -67,30 +70,68 @@ class SubtaskReporter:
             or (done is not None and self.total > 0 and done >= self.total)
         )
         if not is_terminal_hint and (now_m - self._last_write_mono) < self.throttle_sec:
-            if inc is not None:
-                self._pending_inc += float(inc)
+            if total is not None:
+                self._pending_total = float(total)
+            if done is not None:
+                self._pending_done = float(done)
+                self._pending_pct = None
+                self._pending_inc = 0.0
+            elif pct is not None:
+                self._pending_pct = float(pct)
+                self._pending_done = None
+                self._pending_inc = 0.0
+            elif inc is not None:
+                if self._pending_done is not None:
+                    self._pending_done += float(inc)
+                else:
+                    self._pending_inc += float(inc)
             if msg is not None:
                 self._pending_msg = msg
             return False
 
+        eff_total = float(total) if total is not None else self._pending_total
+        eff_done: float | None = done
+        eff_pct: float | None = pct
         eff_inc: float | None = inc
-        if done is None and pct is None:
-            if self._pending_inc:
-                eff_inc = float(inc or 0.0) + self._pending_inc
-        # Clear pending increments whenever a write happens (done/pct overwrite or inc folds it)
-        self._pending_inc = 0.0
+
+        if done is not None:
+            eff_done = float(done)
+            eff_pct = None
+            eff_inc = None
+        elif pct is not None:
+            eff_pct = float(pct)
+            eff_done = None
+            eff_inc = None
+        elif inc is not None:
+            if self._pending_done is not None:
+                eff_done = self._pending_done + float(inc)
+                eff_inc = None
+            else:
+                eff_inc = float(inc) + self._pending_inc
+        else:
+            if self._pending_done is not None:
+                eff_done = self._pending_done
+            elif self._pending_pct is not None:
+                eff_pct = self._pending_pct
+            elif self._pending_inc != 0.0:
+                eff_inc = self._pending_inc
 
         eff_msg = msg if msg is not None else self._pending_msg
+
+        self._pending_done = None
+        self._pending_pct = None
+        self._pending_total = None
+        self._pending_inc = 0.0
         self._pending_msg = None
 
         tprog.update_subtask(
             self._parent.conn,
             self._parent.task_id,
             self.sub_id,
-            done=done,
+            done=eff_done,
             inc=eff_inc,
-            pct=pct,
-            total=total,
+            pct=eff_pct,
+            total=eff_total,
             status=status,
             msg=eff_msg,
         )
@@ -98,18 +139,33 @@ class SubtaskReporter:
         return True
 
     def flush(self) -> bool:
-        """Flush any buffered increments/messages to SQLite immediately."""
-        if self._pending_inc == 0.0 and self._pending_msg is None:
+        """Flush any buffered progress/messages to SQLite immediately."""
+        if (
+            self._pending_done is None
+            and self._pending_pct is None
+            and self._pending_inc == 0.0
+            and self._pending_total is None
+            and self._pending_msg is None
+        ):
             return False
+        done_val = self._pending_done
+        pct_val = self._pending_pct
+        total_val = self._pending_total
         inc_val = self._pending_inc if self._pending_inc != 0.0 else None
         msg_val = self._pending_msg
+        self._pending_done = None
+        self._pending_pct = None
+        self._pending_total = None
         self._pending_inc = 0.0
         self._pending_msg = None
         tprog.update_subtask(
             self._parent.conn,
             self._parent.task_id,
             self.sub_id,
+            done=done_val,
             inc=inc_val,
+            pct=pct_val,
+            total=total_val,
             msg=msg_val,
         )
         self._last_write_mono = time.monotonic()

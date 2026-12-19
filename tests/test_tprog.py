@@ -323,3 +323,171 @@ def test_install_skill_matches_repo_and_has_no_personal_paths(tmp_path: Path) ->
     symlink_path = link_root / "task-progress"
     assert symlink_path.is_symlink()
     assert symlink_path.resolve() == dest.resolve()
+
+
+def test_helper_throttled_done_and_pct_preserved_on_flush_and_exit(tmp_path: Path) -> None:
+    db_path = tmp_path / "helper_done_pct.db"
+    with TaskProgress("helper-2", "Helper Done/Pct", db_path=db_path, throttle_sec=10.0) as tp:
+        sub_done = tp.subtask("by_done", "By Done", total=100, unit="items", throttle_sec=10.0)
+        sub_pct = tp.subtask("by_pct", "By Pct", total=200, unit="MB", throttle_sec=10.0)
+
+        # First call writes immediately; subsequent calls are throttled
+        assert sub_done.update(done=10, msg="step 10") is True
+        assert sub_done.update(done=42, msg="step 42") is False
+        assert sub_done.update(inc=3, msg="step 45") is False
+        assert sub_done.flush() is True
+
+        assert sub_pct.update(pct=10, msg="p10") is True
+        assert sub_pct.update(pct=65, msg="p65") is False
+        # Leave sub_pct buffered for __exit__ auto-flush
+
+    conn = cli.connect_db(db_path)
+    try:
+        task = cli.fetch_task(conn, "helper-2")
+        assert task is not None
+        by_done = next(s for s in task["subtasks"] if s["sub_id"] == "by_done")
+        by_pct = next(s for s in task["subtasks"] if s["sub_id"] == "by_pct")
+        assert by_done["done"] == pytest.approx(45.0)
+        assert by_done["message"] == "step 45"
+        assert by_pct["pct"] == pytest.approx(65.0)
+        assert by_pct["done"] == pytest.approx(130.0)
+        assert by_pct["message"] == "p65"
+    finally:
+        conn.close()
+
+
+def test_parent_eta_excludes_instant_done_and_respects_running_floor(tmp_path: Path) -> None:
+    db_path = tmp_path / "eta_parent.db"
+    conn = cli.connect_db(db_path)
+    try:
+        t0 = time.time() - 60.0
+        cli.create_or_update_task(conn, "p1", "Retroactive Job", agent="codex")
+        cli.upsert_subtask(conn, "p1", "fast_done", title="Pre-done", total=10, weight=5)
+        cli.upsert_subtask(conn, "p1", "active", title="Active", total=100, weight=4)
+        cli.upsert_subtask(conn, "p1", "later", title="Later", total=10, weight=1)
+
+        with cli.write_tx(conn):
+            conn.execute("UPDATE tasks SET started_at = ?, created_at = ? WHERE id = 'p1'", (t0, t0))
+            conn.execute(
+                """
+                UPDATE subtasks
+                   SET done = 10, pct = 100, status = 'done',
+                       started_at = ?, finished_at = ?, updated_at = ?
+                 WHERE task_id = 'p1' AND sub_id = 'fast_done'
+                """,
+                (t0 + 0.1, t0 + 0.1, t0 + 0.1),
+            )
+            conn.execute(
+                """
+                UPDATE subtasks
+                   SET done = 20, pct = 20, status = 'running',
+                       started_at = ?, last_pct = 20, last_progress_at = ?, updated_at = ?, rate_ema = 0.25
+                 WHERE task_id = 'p1' AND sub_id = 'active'
+                """,
+                (t0, t0 + 60.0, t0 + 60.0),
+            )
+
+        task = cli.fetch_task(conn, "p1")
+        assert task is not None
+        active = next(s for s in task["subtasks"] if s["sub_id"] == "active")
+        # Earned pct excludes instant-done fast_done (50% weight); only active contributes 8% over 60s -> ETA >> 60s
+        assert active["eta_sec"] is not None
+        assert task["eta_sec"] is not None
+        assert task["eta_sec"] >= active["eta_sec"]
+        # Ensure it's not falsely tiny (< 100s) due to instant-done inflation
+        assert task["eta_sec"] > 200.0
+    finally:
+        conn.close()
+
+
+def test_cancel_unarchive_ls_status_and_atomic_init(tmp_path: Path) -> None:
+    db_path = tmp_path / "lifecycle.db"
+
+    # Bad subs payload should roll back atomically and leave no orphan parent task
+    bad = _run_cli(db_path, "init", "atomic-bad", "--title", "Should Fail", "--subs", '[{"id":"ok"}, 123]')
+    assert bad.returncode != 0
+    assert json.loads(_run_cli(db_path, "ls", "--all", "--json").stdout)["tasks"] == []
+
+    # Valid tasks with different statuses
+    assert _run_cli(db_path, "init", "t-run", "--title", "Running", "--subs", '[{"id":"a"}]').returncode == 0
+    assert _run_cli(db_path, "init", "t-done", "--title", "Done", "--subs", '[{"id":"a"}]').returncode == 0
+    assert _run_cli(db_path, "init", "t-cancel", "--title", "Cancelled", "--subs", '[{"id":"a"}]').returncode == 0
+
+    assert _run_cli(db_path, "done", "t-done", "--msg", "finished").returncode == 0
+    assert _run_cli(db_path, "cancel", "t-cancel", "--msg", "superseded").returncode == 0
+
+    run_only = json.loads(_run_cli(db_path, "ls", "--status", "running", "--json").stdout)["tasks"]
+    assert [t["id"] for t in run_only] == ["t-run"]
+    cancel_only = json.loads(_run_cli(db_path, "ls", "--status", "cancelled", "--json").stdout)["tasks"]
+    assert [t["id"] for t in cancel_only] == ["t-cancel"]
+
+    assert _run_cli(db_path, "archive", "--done").returncode == 0
+    active = json.loads(_run_cli(db_path, "ls", "--json").stdout)["tasks"]
+    assert [t["id"] for t in active] == ["t-run"]
+
+    assert _run_cli(db_path, "unarchive", "t-done").returncode == 0
+    active_after = {t["id"] for t in json.loads(_run_cli(db_path, "ls", "--json").stdout)["tasks"]}
+    assert active_after == {"t-run", "t-done"}
+
+
+def test_web_archive_done_unarchive_and_done_sse_initial_emit(tmp_path: Path) -> None:
+    db_path = tmp_path / "web_extra.db"
+    with TaskProgress("w-done-1", "Done 1", db_path=db_path) as tp:
+        tp.subtask("s", "S", total=1).done("ok")
+        tp.done("all ok")
+    with TaskProgress("w-done-2", "Done 2", db_path=db_path) as tp:
+        tp.subtask("s", "S", total=1).done("ok")
+        tp.done("all ok")
+
+    srv, thread, base_url = _start_test_server(db_path, read_only=False)
+    try:
+        # Initial SSE frame must emit immediately even when all tasks are done
+        with urllib.request.urlopen(f"{base_url}/api/stream?all=1", timeout=3) as resp:
+            line = resp.readline().decode("utf-8")
+            assert line.startswith("data: ")
+            payload = json.loads(line[len("data: "):])
+            assert len(payload["tasks"]) == 2
+
+        req_arch_done = urllib.request.Request(f"{base_url}/api/tasks/archive-done", method="POST", data=b"")
+        with urllib.request.urlopen(req_arch_done) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["archived"] == 2
+
+        with urllib.request.urlopen(f"{base_url}/api/tasks?all=0") as resp:
+            assert json.loads(resp.read().decode("utf-8"))["tasks"] == []
+
+        req_unarch = urllib.request.Request(f"{base_url}/api/tasks/w-done-1/unarchive", method="POST", data=b"")
+        with urllib.request.urlopen(req_unarch) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["unarchived"] == 1
+
+        with urllib.request.urlopen(f"{base_url}/api/tasks?all=0") as resp:
+            ids = [t["id"] for t in json.loads(resp.read().decode("utf-8"))["tasks"]]
+            assert ids == ["w-done-1"]
+    finally:
+        _stop_test_server(srv, thread)
+
+    # Read-only mode must reject new endpoints with 403
+    srv_ro, thread_ro, base_ro = _start_test_server(db_path, read_only=True)
+    try:
+        for path in ("/api/tasks/archive-done", "/api/tasks/w-done-2/unarchive"):
+            req = urllib.request.Request(f"{base_ro}{path}", method="POST", data=b"")
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req)
+            assert exc_info.value.code == 403
+    finally:
+        _stop_test_server(srv_ro, thread_ro)
+
+
+def test_web_bg_fails_when_port_in_use(tmp_path: Path) -> None:
+    import socket
+
+    db_path = tmp_path / "port_busy.db"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    busy_port = sock.getsockname()[1]
+    try:
+        res = _run_cli(db_path, "web", "--bg", "--host", "127.0.0.1", "--port", str(busy_port))
+        assert res.returncode != 0
+        assert "failed to listen" in res.stderr.lower()
+    finally:
+        sock.close()

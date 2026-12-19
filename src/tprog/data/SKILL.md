@@ -50,10 +50,11 @@ tprog set my-batch-01 process --inc 1 --msg "worker-3 finished item"
 # Direct percentage when total items are unknown
 tprog set my-batch-01 prepare --pct 65 --msg "extracting metadata"
 
-# Mark subtask or whole task complete / failed
+# Mark subtask or whole task complete / failed / cancelled
 tprog done my-batch-01 prepare --msg "all 20 files ready"
 tprog done my-batch-01 --msg "completed"
 tprog fail my-batch-01 process --msg "API timeout on shard 7"
+tprog cancel my-batch-01 --msg "superseded by rerun"
 ```
 
 ### 3. Bash batch loop template
@@ -96,13 +97,14 @@ Tell the user they can inspect all sessions anytime via:
 
 - **Terminal TUI (live refresh + keyboard navigation)**:
   ```bash
-  tprog tui          # ↑/↓ or j/k select, a=all/active, f=agent filter, x=archive done, q=quit
+  tprog tui          # ↑/↓ j/k select, a=active/all, f=agent, x=archive, X=archive done, u=unarchive, r=refresh, q=quit
   tprog tui --once   # single snapshot
   ```
 - **Web Dashboard (SSE real-time updates)**:
   ```bash
-  tprog web --bg     # starts http://127.0.0.1:18790 (add --host 0.0.0.0 --read-only for LAN viewing)
-  tprog web --status # check URL / PID
-  tprog web --stop   # stop background server
+  tprog web --bg      # starts http://127.0.0.1:18790 (add --host 0.0.0.0 --read-only for LAN viewing)
+  tprog web --restart # restart background server cleanly
+  tprog web --status  # check URL / PID
+  tprog web --stop    # stop background server
   ```
-- **Inspection & cleanup**: `tprog ls`, `tprog show <task_id> --json`, `tprog archive --done`, `tprog rm <task_id>`.
+- **Inspection & cleanup**: `tprog ls`, `tprog ls --status running`, `tprog show <task_id> --json`, `tprog archive --done`, `tprog unarchive <task_id>`, `tprog rm <task_id>`.

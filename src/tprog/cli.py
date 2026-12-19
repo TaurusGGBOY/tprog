@@ -46,7 +46,7 @@ else:
     tty = None
 
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "tprog" / "state.db"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 TERMINAL_SUBTASK_STATUSES = {"done", "failed", "skipped", "cancelled"}
 TERMINAL_TASK_STATUSES = {"done", "failed", "cancelled"}
 VALID_SUBTASK_STATUSES = {"pending", "running", "done", "failed", "skipped", "cancelled"}
@@ -213,10 +213,16 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
-    ensure_schema(conn)
+    conn.execute("PRAGMA wal_autocheckpoint=200")
+    conn.execute("PRAGMA journal_size_limit=2097152")
+    has_schema = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subtasks'"
+    ).fetchone()
+    if not has_schema:
+        conn.execute("PRAGMA journal_mode=WAL")
+        ensure_schema(conn)
     return conn
 
 
@@ -345,6 +351,8 @@ def enrich_task(task_row: sqlite3.Row, subtask_rows: list[sqlite3.Row], ref_now:
         subs.append(s)
 
     active_subs = [s for s in subs if s["status"] != "skipped"]
+    weights: list[float] = []
+    w_sum = 0.0
     if not subs:
         overall_pct = 100.0 if task["status"] == "done" else 0.0
     elif not active_subs:
@@ -367,18 +375,58 @@ def enrich_task(task_row: sqlite3.Row, subtask_rows: list[sqlite3.Row], ref_now:
         running_etas = [s["eta_sec"] for s in running_subs if s["eta_sec"] is not None]
         if not pending_subs and running_subs and len(running_etas) == len(running_subs):
             task_eta = max(running_etas)
-        elif task.get("started_at") is not None and overall_pct > 0.0:
-            elapsed = ref_now - float(task["started_at"])
-            if elapsed >= 0.05:
-                rate = overall_pct / elapsed
-                if rate > 1e-9:
-                    task_eta = max(0.0, (100.0 - overall_pct) / rate)
-                else:
-                    task_eta = None
-            else:
-                task_eta = None
         else:
             task_eta = None
+            task_started = task.get("started_at")
+            if task_started is not None:
+                elapsed = ref_now - float(task_started)
+                if elapsed >= 0.05:
+                    def _is_instant_done(sub_item: dict[str, Any]) -> bool:
+                        return (
+                            sub_item["status"] == "done"
+                            and sub_item["elapsed_sec"] < 1.0
+                            and sub_item.get("finished_at") is not None
+                            and (float(sub_item["finished_at"]) - float(task_started)) < 2.0
+                        )
+
+                    if active_subs:
+                        if w_sum <= 1e-9:
+                            earned_pct = sum(
+                                float(s["pct"]) for s in active_subs if not _is_instant_done(s)
+                            ) / len(active_subs)
+                        else:
+                            earned_pct = sum(
+                                w * float(s["pct"])
+                                for w, s in zip(weights, active_subs)
+                                if not _is_instant_done(s)
+                            ) / w_sum
+                    else:
+                        earned_pct = 0.0
+
+                    if earned_pct > 0.0:
+                        task_eta = max(0.0, (100.0 - overall_pct) / (earned_pct / elapsed))
+                    else:
+                        running_rates = [
+                            (w, float(s["rate_pct_sec"]))
+                            for w, s in zip(weights, active_subs)
+                            if s["status"] == "running"
+                            and s.get("rate_pct_sec") is not None
+                            and float(s["rate_pct_sec"]) > 1e-9
+                        ]
+                        if running_rates:
+                            if w_sum <= 1e-9:
+                                active_rate = sum(r for _, r in running_rates) / len(active_subs)
+                            else:
+                                active_rate = sum(w * r for w, r in running_rates) / w_sum
+                            if active_rate > 1e-9:
+                                task_eta = max(0.0, (100.0 - overall_pct) / active_rate)
+                        elif overall_pct > 0.0:
+                            rate = overall_pct / elapsed
+                            if rate > 1e-9:
+                                task_eta = max(0.0, (100.0 - overall_pct) / rate)
+            if running_etas:
+                max_run_eta = max(running_etas)
+                task_eta = max_run_eta if task_eta is None else max(task_eta, max_run_eta)
 
     task["pct"] = overall_pct
     task["eta_sec"] = round(task_eta, 2) if task_eta is not None else None
@@ -451,6 +499,116 @@ def create_or_update_task(
     return tid
 
 
+def _upsert_subtask_in_tx(
+    conn: sqlite3.Connection,
+    task_id: str,
+    sub_id: str,
+    *,
+    ts: float,
+    title: str | None = None,
+    total: float | None = None,
+    weight: float | None = None,
+    unit: str | None = None,
+    order: int | None = None,
+) -> None:
+    existing = conn.execute(
+        "SELECT * FROM subtasks WHERE task_id = ? AND sub_id = ?", (task_id, sub_id)
+    ).fetchone()
+    if existing:
+        new_title = title if title is not None else existing["title"]
+        new_total = float(total) if total is not None else float(existing["total"])
+        new_weight = float(weight) if weight is not None else float(existing["weight"])
+        new_unit = unit if unit is not None else existing["unit"]
+        new_order = int(order) if order is not None else int(existing["sort_order"])
+        new_done = float(existing["done"])
+        new_pct = clamp((new_done / new_total) * 100.0, 0.0, 100.0) if new_total > 0 else float(existing["pct"])
+        conn.execute(
+            """
+            UPDATE subtasks
+               SET title = ?, sort_order = ?, weight = ?, total = ?, pct = ?, unit = ?, updated_at = ?
+             WHERE task_id = ? AND sub_id = ?
+            """,
+            (new_title, new_order, new_weight, new_total, new_pct, new_unit, ts, task_id, sub_id),
+        )
+    else:
+        if order is None:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) AS m FROM subtasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            new_order = int(max_row["m"]) + 1
+        else:
+            new_order = int(order)
+        new_total = float(total) if total is not None else 100.0
+        new_weight = float(weight) if weight is not None else 1.0
+        conn.execute(
+            """
+            INSERT INTO subtasks (task_id, sub_id, title, sort_order, weight, done, total, pct, unit,
+                                  status, message, rate_ema, last_pct, last_progress_at,
+                                  created_at, started_at, updated_at, finished_at)
+            VALUES (?, ?, ?, ?, ?, 0.0, ?, 0.0, ?, 'pending', '', NULL, NULL, NULL, ?, NULL, ?, NULL)
+            """,
+            (task_id, sub_id, title or sub_id, new_order, new_weight, new_total, unit or "", ts, ts),
+        )
+
+
+def init_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    title: str,
+    subs: list[Any],
+    *,
+    agent: str | None = None,
+    session_id: str = "",
+    cwd: str | None = None,
+) -> str:
+    """Create/update a parent task and all subtasks atomically in one transaction."""
+    resolved_agent = detect_agent(agent)
+    resolved_cwd = str(Path(cwd or os.getcwd()).resolve())
+    ts = now_ts()
+    with write_tx(conn):
+        existing = conn.execute("SELECT id, started_at FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if existing:
+            started_at = existing["started_at"] or ts
+            conn.execute(
+                """
+                UPDATE tasks
+                   SET title = ?, agent = ?, session_id = ?, cwd = ?, status = 'running',
+                       message = '', started_at = ?, updated_at = ?, archived = 0, meta_json = '{}'
+                 WHERE id = ?
+                """,
+                (title, resolved_agent, session_id, resolved_cwd, started_at, ts, task_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO tasks (id, title, agent, session_id, cwd, status, message,
+                                   created_at, started_at, updated_at, finished_at, archived, meta_json)
+                VALUES (?, ?, ?, ?, ?, 'running', '', ?, ?, ?, NULL, 0, '{}')
+                """,
+                (task_id, title, resolved_agent, session_id, resolved_cwd, ts, ts, ts),
+            )
+        for idx, item in enumerate(subs, start=1):
+            if isinstance(item, str):
+                _upsert_subtask_in_tx(conn, task_id, item, ts=ts, title=item, order=idx)
+            elif isinstance(item, dict):
+                sid = str(item.get("id") or item.get("sub_id") or f"sub-{idx}")
+                _upsert_subtask_in_tx(
+                    conn,
+                    task_id,
+                    sid,
+                    ts=ts,
+                    title=item.get("title") or sid,
+                    total=item.get("total", 100.0),
+                    weight=item.get("weight", 1.0),
+                    unit=item.get("unit", ""),
+                    order=item.get("order", idx),
+                )
+            else:
+                raise ValueError("Each item in --subs must be an object or string")
+        conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (ts, task_id))
+    return task_id
+
+
 def upsert_subtask(
     conn: sqlite3.Connection,
     task_id: str,
@@ -476,59 +634,33 @@ def upsert_subtask(
                 """,
                 (task_id, task_id, detect_agent(), os.getcwd(), ts, ts, ts),
             )
-        existing = conn.execute(
-            "SELECT * FROM subtasks WHERE task_id = ? AND sub_id = ?", (task_id, sub_id)
-        ).fetchone()
-        if existing:
-            new_title = title if title is not None else existing["title"]
-            new_total = float(total) if total is not None else float(existing["total"])
-            new_weight = float(weight) if weight is not None else float(existing["weight"])
-            new_unit = unit if unit is not None else existing["unit"]
-            new_order = int(order) if order is not None else int(existing["sort_order"])
-            new_done = float(existing["done"])
-            new_pct = clamp((new_done / new_total) * 100.0, 0.0, 100.0) if new_total > 0 else float(existing["pct"])
-            conn.execute(
-                """
-                UPDATE subtasks
-                   SET title = ?, sort_order = ?, weight = ?, total = ?, pct = ?, unit = ?, updated_at = ?
-                 WHERE task_id = ? AND sub_id = ?
-                """,
-                (new_title, new_order, new_weight, new_total, new_pct, new_unit, ts, task_id, sub_id),
-            )
-        else:
-            if order is None:
-                max_row = conn.execute(
-                    "SELECT COALESCE(MAX(sort_order), 0) AS m FROM subtasks WHERE task_id = ?", (task_id,)
-                ).fetchone()
-                new_order = int(max_row["m"]) + 1
-            else:
-                new_order = int(order)
-            new_total = float(total) if total is not None else 100.0
-            new_weight = float(weight) if weight is not None else 1.0
-            conn.execute(
-                """
-                INSERT INTO subtasks (task_id, sub_id, title, sort_order, weight, done, total, pct, unit,
-                                      status, message, rate_ema, last_pct, last_progress_at,
-                                      created_at, started_at, updated_at, finished_at)
-                VALUES (?, ?, ?, ?, ?, 0.0, ?, 0.0, ?, 'pending', '', NULL, NULL, NULL, ?, NULL, ?, NULL)
-                """,
-                (task_id, sub_id, title or sub_id, new_order, new_weight, new_total, unit or "", ts, ts),
-            )
+        _upsert_subtask_in_tx(
+            conn,
+            task_id,
+            sub_id,
+            ts=ts,
+            title=title,
+            total=total,
+            weight=weight,
+            unit=unit,
+            order=order,
+        )
         conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (ts, task_id))
 
 
-def _sync_parent_after_subtask_write(conn: sqlite3.Connection, task_id: str, ts: float) -> None:
+def _sync_parent_after_subtask_write(conn: sqlite3.Connection, task_id: str, ts: float) -> bool:
+    """Sync parent task status after a subtask write. Returns True if parent transitioned to done."""
     task = conn.execute("SELECT status, started_at, finished_at FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if not task:
-        return
+        return False
     if task["status"] in {"failed", "cancelled"}:
         conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (ts, task_id))
-        return
+        return False
 
     subs = conn.execute("SELECT status FROM subtasks WHERE task_id = ?", (task_id,)).fetchall()
     if not subs:
         conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (ts, task_id))
-        return
+        return False
 
     statuses = [r["status"] for r in subs]
     if all(st in {"done", "skipped"} for st in statuses):
@@ -538,6 +670,7 @@ def _sync_parent_after_subtask_write(conn: sqlite3.Connection, task_id: str, ts:
             "UPDATE tasks SET status = 'done', started_at = ?, updated_at = ?, finished_at = ? WHERE id = ?",
             (started_at, ts, finished_at, task_id),
         )
+        return task["status"] != "done"
     elif any(st in {"running", "done", "failed"} for st in statuses):
         started_at = task["started_at"] or ts
         conn.execute(
@@ -546,6 +679,7 @@ def _sync_parent_after_subtask_write(conn: sqlite3.Connection, task_id: str, ts:
         )
     else:
         conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (ts, task_id))
+    return False
 
 
 def update_subtask(
@@ -705,11 +839,14 @@ def update_subtask(
                 sub_id,
             ),
         )
-        _sync_parent_after_subtask_write(conn, task_id, ts)
+        parent_finished = _sync_parent_after_subtask_write(conn, task_id, ts)
         updated_row = conn.execute(
             "SELECT * FROM subtasks WHERE task_id = ? AND sub_id = ?", (task_id, sub_id)
         ).fetchone()
-        return dict(updated_row)
+        result = dict(updated_row)
+    if parent_finished:
+        _checkpoint_wal(conn)
+    return result
 
 
 def mark_task_terminal(
@@ -763,6 +900,7 @@ def mark_task_terminal(
                         "UPDATE subtasks SET status = ?, updated_at = ?, finished_at = ? WHERE task_id = ? AND sub_id = ?",
                         (status, ts, ts, task_id, s["sub_id"]),
                     )
+    _checkpoint_wal(conn)
 
 
 def fetch_tasks(
@@ -770,6 +908,7 @@ def fetch_tasks(
     *,
     include_archived: bool = False,
     agent_filter: str | None = None,
+    status_filter: str | None = None,
     stall_sec: float = 300.0,
 ) -> list[dict[str, Any]]:
     ref_now = now_ts()
@@ -780,6 +919,9 @@ def fetch_tasks(
     if agent_filter and agent_filter != "all":
         clauses.append("agent = ?")
         params.append(agent_filter)
+    if status_filter and status_filter != "all":
+        clauses.append("status = ?")
+        params.append(status_filter)
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     task_rows = conn.execute(
         f"SELECT * FROM tasks {where_sql} ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, updated_at DESC",
@@ -831,6 +973,19 @@ def archive_tasks(conn: sqlite3.Connection, task_id: str | None = None, done_onl
                 (ts,),
             )
             changed = cur.rowcount
+    if changed > 0:
+        _checkpoint_wal(conn)
+    return changed
+
+
+def unarchive_task(conn: sqlite3.Connection, task_id: str) -> int:
+    ts = now_ts()
+    with write_tx(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET archived = 0, updated_at = ? WHERE id = ? AND archived != 0",
+            (ts, task_id),
+        )
+        changed = cur.rowcount
     if changed > 0:
         _checkpoint_wal(conn)
     return changed
@@ -926,7 +1081,7 @@ def render_rich_view(
     header_text.append(f"  | {clock}", style="dim")
 
     footer_text = Text(
-        " Keys: [↑/↓ or j/k] Select  [a] Active/All  [f] Agent Filter  [x] Archive Done  [r] Refresh  [q] Quit",
+        " Keys: [↑/↓ j/k] Select  [a] Active/All  [f] Agent  [x] Archive  [X] Archive Done  [u] Unarchive  [r] Refresh  [q] Quit",
         style="dim white",
     )
 
@@ -992,6 +1147,15 @@ def render_rich_view(
 
     selected_task = tasks[selected_idx] if (tasks and 0 <= selected_idx < len(tasks)) else None
     sub_title = f"Subtasks: {selected_task['title']} ({selected_task['id']})" if selected_task else "Subtasks"
+    sub_caption: str | None = None
+    if selected_task:
+        cap_parts = [
+            f"cwd: {selected_task.get('cwd') or '-'}",
+            f"elapsed: {fmt_duration(selected_task['elapsed_sec'])}",
+        ]
+        if selected_task.get("message"):
+            cap_parts.append(f"msg: {selected_task['message']}")
+        sub_caption = " | ".join(cap_parts)
     sub_table = Table(
         box=box.ROUNDED,
         expand=True,
@@ -1000,12 +1164,19 @@ def render_rich_view(
         header_style="bold bright_white",
         title=sub_title,
         title_style="bold cyan",
+        caption=sub_caption,
+        caption_style="dim",
+        caption_justify="left",
     )
     sub_table.add_column("#", width=2, justify="right", no_wrap=True)
     sub_table.add_column("Subtask", min_width=12, ratio=2, overflow="ellipsis", no_wrap=True)
     sub_table.add_column("Progress", width=prog_col_w, no_wrap=True)
     sub_table.add_column("Count", width=10 if compact else 14, justify="right", no_wrap=True)
-    sub_table.add_column("ETA", width=6, justify="right", no_wrap=True)
+    if not compact:
+        sub_table.add_column("Elap", width=6, justify="right", no_wrap=True)
+        sub_table.add_column("ETA", width=6, justify="right", no_wrap=True)
+    else:
+        sub_table.add_column("Time", width=6, justify="right", no_wrap=True)
     sub_table.add_column("State", width=5, no_wrap=True)
     if not compact:
         sub_table.add_column("Heartbeat", width=9, justify="right", no_wrap=True)
@@ -1014,6 +1185,7 @@ def render_rich_view(
     if selected_task and selected_task["subtasks"]:
         for idx, s in enumerate(selected_task["subtasks"], start=1):
             pct = float(s["pct"])
+            is_term = s["status"] in TERMINAL_SUBTASK_STATUSES
             bar_color = "green" if s["status"] == "done" else ("red" if s["status"] == "failed" else ("yellow" if s["stalled"] else "bright_cyan"))
             bar_text = Text()
             bar_text.append(fmt_progress_bar(pct, bar_w), style=bar_color)
@@ -1021,22 +1193,33 @@ def render_rich_view(
             bar_text.append(pct_str, style="bold white")
             unit_suffix = f" {s['unit']}" if s.get("unit") else ""
             count_str = f"{fmt_number(float(s['done']))}/{fmt_number(float(s['total']))}{unit_suffix}"
+            elap_str = fmt_duration(s["elapsed_sec"]) if s.get("started_at") is not None else "--"
+            eta_cell = Text("--", style="dim") if is_term else Text(fmt_duration(s["eta_sec"]))
             sub_cells: list[Any] = [
                 str(idx),
                 s["title"],
                 bar_text,
                 count_str,
-                fmt_duration(s["eta_sec"]),
-                _status_badge(s["status"], s["stalled"]),
             ]
             if not compact:
-                sub_cells.append(_age_str(float(s["age_sec"])))
+                sub_cells.append(elap_str)
+                sub_cells.append(eta_cell)
+            else:
+                if is_term:
+                    time_style = "green" if s["status"] == "done" else "dim"
+                    sub_cells.append(Text(elap_str, style=time_style))
+                else:
+                    sub_cells.append(fmt_duration(s["eta_sec"]))
+            sub_cells.append(_status_badge(s["status"], s["stalled"]))
+            if not compact:
+                sub_cells.append(Text("--", style="dim") if is_term else _age_str(float(s["age_sec"])))
             sub_cells.append(s.get("message") or "")
             sub_table.add_row(*sub_cells)
     else:
         empty_sub = ["-", "No subtasks", "-", "-", "-", "-", ""]
         if not compact:
-            empty_sub.insert(6, "-")
+            empty_sub.insert(4, "-")
+            empty_sub.insert(7, "-")
         sub_table.add_row(*empty_sub)
 
     return Group(
@@ -1182,12 +1365,22 @@ def run_tui(
                 elif key in ("f", "F"):
                     agent_idx = (agent_idx + 1) % len(agent_cycle)
                     dirty = True
-                elif key in ("x", "X"):
+                elif key == "x":
                     if tasks and 0 <= selected_idx < len(tasks):
                         t_sel = tasks[selected_idx]
                         if t_sel["status"] in TERMINAL_TASK_STATUSES:
                             archive_tasks(conn, task_id=t_sel["id"])
                             selected_task_id = None
+                            dirty = True
+                elif key == "X":
+                    if archive_tasks(conn, done_only=True) > 0:
+                        selected_task_id = None
+                        dirty = True
+                elif key in ("u", "U"):
+                    if tasks and 0 <= selected_idx < len(tasks):
+                        t_sel = tasks[selected_idx]
+                        if t_sel.get("archived"):
+                            unarchive_task(conn, t_sel["id"])
                             dirty = True
                 elif key in ("r", "R"):
                     dirty = True
@@ -1295,6 +1488,34 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
   .pill:hover { border-color: var(--accent); color: var(--text); }
   .pill.active { background: #0c4a6e; border-color: var(--accent); color: #e0f2fe; font-weight: 600; }
+  .search-input {
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    width: 190px;
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  .search-input:focus { border-color: var(--accent); }
+  .search-input::placeholder { color: var(--muted); }
+  .toggle-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    width: 22px;
+    height: 22px;
+    line-height: 22px;
+    text-align: center;
+    padding: 0;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .toggle-btn:hover { background: rgba(255,255,255,0.06); color: var(--text); }
+  .sub-elap { color: var(--muted); }
   .live-dot {
     display: inline-flex;
     align-items: center;
@@ -1454,6 +1675,9 @@ WEB_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="controls">
     <div id="agentFilters" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+    <div id="statusFilters" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索任务 / 子任务..." autocomplete="off" />
+    <button class="pill" id="archiveDoneBtn">归档已完成</button>
     <button class="pill" id="toggleAllBtn">显示已归档</button>
     <span class="live-dot" id="liveStatus">● SSE 实时连接</span>
   </div>
@@ -1464,8 +1688,14 @@ WEB_HTML = r"""<!DOCTYPE html>
 const state = {
   tasks: [],
   agent: 'all',
+  status: 'all',
+  query: '',
   showAll: false,
   readOnly: false,
+  collapseOverrides: new Map(),
+  lastAppHtml: '',
+  pendingRender: false,
+  filtersInitialized: false,
 };
 
 function escapeHtml(s) {
@@ -1484,7 +1714,9 @@ function fmtDur(sec) {
   const m = Math.floor(s / 60), r = s % 60;
   if (m < 60) return m + 'm' + String(r).padStart(2, '0') + 's';
   const h = Math.floor(m / 60), rm = m % 60;
-  return h + 'h' + String(rm).padStart(2, '0') + 'm';
+  if (h < 24) return h + 'h' + String(rm).padStart(2, '0') + 'm';
+  const d = Math.floor(h / 24), rh = h % 24;
+  return d + 'd' + String(rh).padStart(2, '0') + 'h';
 }
 
 function fmtNum(v) {
@@ -1503,25 +1735,88 @@ function barClass(status, stalled) {
   return '';
 }
 
-function renderFilters() {
+function isTerminalSub(status) {
+  return status === 'done' || status === 'failed' || status === 'skipped' || status === 'cancelled';
+}
+
+function initFilters() {
+  if (state.filtersInitialized) return;
   const agents = ['all', 'agy', 'codex', 'claude', 'opencode', 'copilot', 'cli'];
-  const wrap = document.getElementById('agentFilters');
-  wrap.innerHTML = agents.map(a =>
-    `<button class="pill ${state.agent === a ? 'active' : ''}" data-agent="${a}">${a === 'all' ? '全部 Agent' : a}</button>`
+  const aWrap = document.getElementById('agentFilters');
+  aWrap.innerHTML = agents.map(a =>
+    `<button class="pill" data-agent="${a}">${a === 'all' ? '全部 Agent' : a}</button>`
   ).join('');
-  wrap.querySelectorAll('button').forEach(btn => {
-    btn.onclick = () => { state.agent = btn.dataset.agent; render(); };
+  aWrap.querySelectorAll('button').forEach(btn => {
+    btn.onclick = () => { state.agent = btn.dataset.agent; render(true); };
+  });
+
+  const statuses = [
+    ['all', '全部状态'],
+    ['running', '运行中'],
+    ['done', '已完成'],
+    ['failed', '失败'],
+  ];
+  const sWrap = document.getElementById('statusFilters');
+  sWrap.innerHTML = statuses.map(([k, lbl]) =>
+    `<button class="pill" data-status="${k}">${lbl}</button>`
+  ).join('');
+  sWrap.querySelectorAll('button').forEach(btn => {
+    btn.onclick = () => { state.status = btn.dataset.status; render(true); };
+  });
+
+  const searchInput = document.getElementById('searchInput');
+  searchInput.addEventListener('input', () => {
+    state.query = searchInput.value.trim().toLowerCase();
+    render(true);
+  });
+
+  document.getElementById('archiveDoneBtn').onclick = archiveDoneTasks;
+  document.getElementById('toggleAllBtn').onclick = () => {
+    state.showAll = !state.showAll;
+    render(true);
+  };
+  state.filtersInitialized = true;
+}
+
+function syncFilterButtons() {
+  initFilters();
+  document.querySelectorAll('#agentFilters button').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.agent === state.agent);
+  });
+  document.querySelectorAll('#statusFilters button').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.status === state.status);
   });
   const toggleBtn = document.getElementById('toggleAllBtn');
   toggleBtn.className = 'pill ' + (state.showAll ? 'active' : '');
   toggleBtn.textContent = state.showAll ? '隐藏已归档' : '显示已归档';
+  const archDoneBtn = document.getElementById('archiveDoneBtn');
+  archDoneBtn.style.display = state.readOnly ? 'none' : '';
 }
 
-function render() {
-  renderFilters();
+function matchesQuery(t, q) {
+  if (!q) return true;
+  if ([t.title, t.id, t.cwd, t.message, t.agent].some(v => String(v ?? '').toLowerCase().includes(q))) {
+    return true;
+  }
+  return (t.subtasks || []).some(s =>
+    [s.title, s.sub_id, s.message].some(v => String(v ?? '').toLowerCase().includes(q))
+  );
+}
+
+function isCardCollapsed(t, hasRunningVisible) {
+  if (state.collapseOverrides.has(t.id)) {
+    return state.collapseOverrides.get(t.id);
+  }
+  return hasRunningVisible && (t.status === 'done' || Boolean(t.archived));
+}
+
+function render(force = false) {
+  syncFilterButtons();
   const visible = state.tasks.filter(t => {
     if (!state.showAll && t.archived) return false;
     if (state.agent !== 'all' && t.agent !== state.agent) return false;
+    if (state.status !== 'all' && t.status !== state.status) return false;
+    if (!matchesQuery(t, state.query)) return false;
     return true;
   });
 
@@ -1532,16 +1827,26 @@ function render() {
     `<span>运行中 <b>${runCnt}</b></span><span>已完成 <b>${doneCnt}</b></span><span>失败 <b>${failCnt}</b></span><span>总计 <b>${visible.length}</b></span>`;
 
   const app = document.getElementById('app');
-  if (!visible.length) {
-    app.innerHTML = `<div class="empty">暂无匹配的任务记录。在任意 Agent 会话中运行 <code>tprog init ...</code> 或 <code>tprog new ...</code> 即可实时出现在此处。</div>`;
-    return;
+  if (!force) {
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.anchorNode && app.contains(sel.anchorNode)) {
+      state.pendingRender = true;
+      return;
+    }
   }
+  state.pendingRender = false;
 
-  app.innerHTML = visible.map(t => {
-    const proj = t.cwd ? t.cwd.split('/').filter(Boolean).pop() : '-';
-    const stLabel = t.stalled ? 'STALL' : t.status;
-    const stCls = t.stalled ? 'st-stalled' : ('st-' + t.status);
-    const subsHtml = (t.subtasks && t.subtasks.length) ? `
+  const hasRunningVisible = runCnt > 0;
+  let nextHtml = '';
+  if (!visible.length) {
+    nextHtml = `<div class="empty">暂无匹配的任务记录。在任意 Agent 会话中运行 <code>tprog init ...</code> 或 <code>tprog new ...</code> 即可实时出现在此处。</div>`;
+  } else {
+    nextHtml = visible.map(t => {
+      const proj = t.cwd ? t.cwd.split('/').filter(Boolean).pop() : '-';
+      const stLabel = t.stalled ? 'STALL' : t.status;
+      const stCls = t.stalled ? 'st-stalled' : ('st-' + t.status);
+      const collapsed = isCardCollapsed(t, hasRunningVisible);
+      const subsHtml = collapsed ? '' : ((t.subtasks && t.subtasks.length) ? `
       <table>
         <thead>
           <tr>
@@ -1550,6 +1855,7 @@ function render() {
             <th>进度</th>
             <th>数量</th>
             <th>速率</th>
+            <th>耗时</th>
             <th>ETA</th>
             <th>状态</th>
             <th>心跳</th>
@@ -1562,6 +1868,10 @@ function render() {
             const sstLbl = s.stalled ? 'STALL' : s.status;
             const rateStr = s.rate_pct_sec ? (s.rate_pct_sec.toFixed(2) + '%/s') : '--';
             const unit = s.unit ? (' ' + escapeHtml(s.unit)) : '';
+            const isTerm = isTerminalSub(s.status);
+            const elapStr = s.started_at != null ? fmtDur(s.elapsed_sec) : '--';
+            const etaStr = isTerm ? '--' : fmtDur(s.eta_sec);
+            const hbStr = isTerm ? '--' : fmtAge(s.age_sec);
             return `<tr>
               <td class="num">${idx + 1}</td>
               <td><b>${escapeHtml(s.title)}</b> <span class="task-id">(${escapeHtml(s.sub_id)})</span></td>
@@ -1573,20 +1883,22 @@ function render() {
               </td>
               <td class="num">${fmtNum(s.done)} / ${fmtNum(s.total)}${unit}</td>
               <td class="num">${rateStr}</td>
-              <td class="num">${fmtDur(s.eta_sec)}</td>
+              <td class="num sub-elap">${elapStr}</td>
+              <td class="num">${etaStr}</td>
               <td><span class="badge ${sstCls}">${escapeHtml(sstLbl)}</span></td>
-              <td class="num">${fmtAge(s.age_sec)}</td>
+              <td class="num">${hbStr}</td>
               <td class="msg-cell">${escapeHtml(s.message)}</td>
             </tr>`;
           }).join('')}
         </tbody>
       </table>
-    ` : `<div style="padding:14px 18px;color:var(--muted);font-size:13px;">尚无子任务</div>`;
+    ` : `<div style="padding:14px 18px;color:var(--muted);font-size:13px;">尚无子任务</div>`);
 
-    return `<section class="card ${t.stalled ? 'stalled' : ''}">
+      return `<section class="card ${t.stalled ? 'stalled' : ''}">
       <div class="card-head">
         <div>
           <div class="title-row">
+            <button class="toggle-btn" data-action="toggle" data-task-id="${escapeHtml(t.id)}" title="${collapsed ? '展开子任务' : '折叠子任务'}">${collapsed ? '▸' : '▾'}</button>
             <span class="agent-tag agent-${escapeHtml(t.agent)}">${escapeHtml(t.agent)}</span>
             <span class="task-title">${escapeHtml(t.title)}</span>
             <span class="badge ${stCls}">${escapeHtml(stLabel)}</span>
@@ -1605,13 +1917,20 @@ function render() {
         <div class="right-box">
           <div class="big-pct">${Number(t.pct).toFixed(1)}%</div>
           ${(!state.readOnly && !t.archived) ? `<button class="btn-sm" data-action="archive" data-task-id="${escapeHtml(t.id)}">归档</button>` : ''}
+          ${(!state.readOnly && t.archived) ? `<button class="btn-sm" data-action="unarchive" data-task-id="${escapeHtml(t.id)}">取消归档</button>` : ''}
           ${!state.readOnly ? `<button class="btn-sm btn-del" data-action="delete" data-task-id="${escapeHtml(t.id)}">删除</button>` : ''}
         </div>
       </div>
       <div class="bar-track card-bar"><div class="bar-fill ${barClass(t.status, t.stalled)}" style="width:${Number(t.pct).toFixed(2)}%"></div></div>
       ${subsHtml}
     </section>`;
-  }).join('');
+    }).join('');
+  }
+
+  if (nextHtml !== state.lastAppHtml) {
+    app.innerHTML = nextHtml;
+    state.lastAppHtml = nextHtml;
+  }
 }
 
 async function refreshOnce() {
@@ -1629,6 +1948,16 @@ async function archiveTask(id) {
   await refreshOnce();
 }
 
+async function unarchiveTask(id) {
+  await fetch('/api/tasks/' + encodeURIComponent(id) + '/unarchive', { method: 'POST' });
+  await refreshOnce();
+}
+
+async function archiveDoneTasks() {
+  await fetch('/api/tasks/archive-done', { method: 'POST' });
+  await refreshOnce();
+}
+
 async function deleteTask(id) {
   if (!window.confirm('确认永久删除任务 ' + id + ' ？')) return;
   await fetch('/api/tasks/' + encodeURIComponent(id), { method: 'DELETE' });
@@ -1637,20 +1966,35 @@ async function deleteTask(id) {
 
 document.getElementById('app').addEventListener('click', (ev) => {
   const btn = ev.target.closest('button[data-action][data-task-id]');
-  if (!btn || state.readOnly) return;
+  if (!btn) return;
   const id = btn.dataset.taskId;
   if (!id) return;
+  if (btn.dataset.action === 'toggle') {
+    const hasRunningVisible = state.tasks.some(t => (state.showAll || !t.archived) && (state.agent === 'all' || t.agent === state.agent) && (state.status === 'all' || t.status === state.status) && matchesQuery(t, state.query) && t.status === 'running');
+    const target = state.tasks.find(t => t.id === id);
+    if (!target) return;
+    const currentlyCollapsed = isCardCollapsed(target, hasRunningVisible);
+    state.collapseOverrides.set(id, !currentlyCollapsed);
+    render(true);
+    return;
+  }
+  if (state.readOnly) return;
   if (btn.dataset.action === 'archive') {
     archiveTask(id);
+  } else if (btn.dataset.action === 'unarchive') {
+    unarchiveTask(id);
   } else if (btn.dataset.action === 'delete') {
     deleteTask(id);
   }
 });
 
-document.getElementById('toggleAllBtn').onclick = () => {
-  state.showAll = !state.showAll;
-  render();
-};
+document.addEventListener('selectionchange', () => {
+  if (!state.pendingRender) return;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) {
+    render(true);
+  }
+});
 
 function connectStream() {
   const dot = document.getElementById('liveStatus');
@@ -1681,6 +2025,25 @@ connectStream();
 </body>
 </html>
 """
+
+
+def _sse_signature(tasks: list[dict[str, Any]]) -> tuple[Any, ...]:
+    """Return a lightweight structural signature ignoring sub-second clock jitter."""
+    return tuple(
+        (
+            t["id"],
+            t["status"],
+            t["archived"],
+            t["updated_at"],
+            t["stalled"],
+            t["pct"],
+            tuple(
+                (s["sub_id"], s["status"], s["updated_at"], s["stalled"], s["pct"], s["message"])
+                for s in t["subtasks"]
+            ),
+        )
+        for t in tasks
+    )
 
 
 class TprogHTTPServer(http.server.ThreadingHTTPServer):
@@ -1771,26 +2134,28 @@ class TprogRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.end_headers()
 
-            last_payload: str | None = None
-            last_keepalive = time.monotonic()
+            last_sig: tuple[Any, ...] | None = None
+            last_push = 0.0
             conn = connect_db(srv.db_path)
             try:
                 while not srv.stop_event.is_set():
                     tasks = fetch_tasks(conn, include_archived=include_all, stall_sec=srv.stall_sec)
-                    # Strip volatile age_sec/elapsed_sec sub-second jitter when checking diff,
-                    # OR emit every ~0.8s while running tasks exist so ETA ticks smoothly.
                     has_running = any(t["status"] == "running" for t in tasks)
-                    body = json.dumps({"tasks": tasks, "read_only": srv.read_only}, ensure_ascii=False)
-                    if body != last_payload or has_running:
+                    sig = _sse_signature(tasks)
+                    now_m = time.monotonic()
+                    should_push = (
+                        last_sig is None
+                        or sig != last_sig
+                        or (has_running and (now_m - last_push) >= 1.0)
+                        or ((not has_running) and (now_m - last_push) >= 15.0)
+                    )
+                    if should_push:
+                        body = json.dumps({"tasks": tasks, "read_only": srv.read_only}, ensure_ascii=False)
                         frame = f"data: {body}\n\n".encode("utf-8")
                         self.wfile.write(frame)
                         self.wfile.flush()
-                        last_payload = body
-                        last_keepalive = time.monotonic()
-                    elif (time.monotonic() - last_keepalive) >= 15.0:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
-                        last_keepalive = time.monotonic()
+                        last_sig = sig
+                        last_push = now_m
                     srv.stop_event.wait(0.8)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
@@ -1806,6 +2171,14 @@ class TprogRequestHandler(http.server.BaseHTTPRequestHandler):
         if srv.read_only:
             self._send_json(403, {"error": "Read-only mode"})
             return
+        if parsed.path == "/api/tasks/archive-done":
+            conn = connect_db(srv.db_path)
+            try:
+                cnt = archive_tasks(conn, done_only=True)
+            finally:
+                conn.close()
+            self._send_json(200, {"archived": cnt})
+            return
         if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/archive"):
             task_id = urllib.parse.unquote(parsed.path[len("/api/tasks/"):-len("/archive")]).strip("/")
             conn = connect_db(srv.db_path)
@@ -1814,6 +2187,15 @@ class TprogRequestHandler(http.server.BaseHTTPRequestHandler):
             finally:
                 conn.close()
             self._send_json(200, {"archived": cnt})
+            return
+        if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/unarchive"):
+            task_id = urllib.parse.unquote(parsed.path[len("/api/tasks/"):-len("/unarchive")]).strip("/")
+            conn = connect_db(srv.db_path)
+            try:
+                cnt = unarchive_task(conn, task_id)
+            finally:
+                conn.close()
+            self._send_json(200, {"unarchived": cnt})
             return
         self._send_json(404, {"error": "Not found"})
 
@@ -1838,10 +2220,17 @@ class TprogRequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
 
-def _wait_port_open(host: str, port: int, timeout: float = 4.0) -> bool:
+def _wait_port_open(
+    host: str,
+    port: int,
+    timeout: float = 4.0,
+    proc: subprocess.Popen[bytes] | None = None,
+) -> bool:
     check_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
         try:
             with socket.create_connection((check_host, port), timeout=0.3):
                 return True
@@ -1850,42 +2239,56 @@ def _wait_port_open(host: str, port: int, timeout: float = 4.0) -> bool:
     return False
 
 
+def _stop_web_process(db_path: Path) -> tuple[bool, int | None]:
+    info = read_web_info(db_path)
+    if not info:
+        return False, None
+    pid = int(info["pid"])
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+            time.sleep(0.1)
+        except ProcessLookupError:
+            break
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    get_pid_file(db_path).unlink(missing_ok=True)
+    return True, pid
+
+
 def run_web(
     db_path: Path,
     *,
     host: str = "127.0.0.1",
     port: int = 18790,
     bg: bool = False,
+    restart: bool = False,
     stop: bool = False,
     status: bool = False,
     stall_sec: float = 300.0,
     read_only: bool = False,
 ) -> int:
     if stop:
-        info = read_web_info(db_path)
-        if not info:
+        stopped, pid = _stop_web_process(db_path)
+        if not stopped:
             print("tprog web is not running.")
-            return 0
-        pid = int(info["pid"])
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.1)
-            except ProcessLookupError:
-                break
         else:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        get_pid_file(db_path).unlink(missing_ok=True)
-        print(f"Stopped tprog web (pid={pid}).")
+            print(f"Stopped tprog web (pid={pid}).")
         return 0
+
+    if restart:
+        stopped, pid = _stop_web_process(db_path)
+        if stopped:
+            print(f"Stopped tprog web (pid={pid}).")
+        bg = True
 
     if status:
         info = read_web_info(db_path)
@@ -1934,9 +2337,19 @@ def run_web(
                 start_new_session=True,
                 env=env,
             )
-        if _wait_port_open(host, port, timeout=4.0):
-            print(f"tprog web started (pid={proc.pid}) -> http://{host}:{port}")
-            return 0
+        if _wait_port_open(host, port, timeout=4.0, proc=proc):
+            pid_deadline = time.monotonic() + 1.0
+            while time.monotonic() < pid_deadline:
+                if proc.poll() is not None:
+                    break
+                info = read_web_info(db_path)
+                if info and int(info.get("pid", -1)) == proc.pid:
+                    print(f"tprog web started (pid={proc.pid}) -> http://{host}:{port}")
+                    return 0
+                time.sleep(0.05)
+            if proc.poll() is None:
+                print(f"tprog web started (pid={proc.pid}) -> http://{host}:{port}")
+                return 0
         print(f"tprog web failed to listen on {host}:{port}; check {log_file}", file=sys.stderr)
         return 1
 
@@ -2128,9 +2541,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_fail.add_argument("sub_id", nargs="?")
     p_fail.add_argument("--msg")
 
+    p_cancel = sub.add_parser("cancel", help="Mark task or subtask as cancelled")
+    p_cancel.add_argument("task_id")
+    p_cancel.add_argument("sub_id", nargs="?")
+    p_cancel.add_argument("--msg")
+
     p_ls = sub.add_parser("ls", help="List tasks")
     p_ls.add_argument("--all", action="store_true", dest="show_all", help="Include archived tasks")
     p_ls.add_argument("--agent", help="Filter by agent")
+    p_ls.add_argument("--status", choices=sorted(VALID_TASK_STATUSES), help="Filter by status")
     p_ls.add_argument("--stall-sec", type=float, default=300.0)
     p_ls.add_argument("--json", action="store_true", dest="as_json")
 
@@ -2142,6 +2561,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch = sub.add_parser("archive", help="Archive task(s)")
     p_arch.add_argument("task_id", nargs="?")
     p_arch.add_argument("--done", action="store_true", help="Archive all completed/failed/cancelled tasks")
+
+    p_unarch = sub.add_parser("unarchive", help="Restore an archived task")
+    p_unarch.add_argument("task_id")
 
     p_rm = sub.add_parser("rm", help="Delete a task permanently")
     p_rm.add_argument("task_id")
@@ -2157,6 +2579,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--host", default="127.0.0.1")
     p_web.add_argument("--port", type=int, default=18790)
     p_web.add_argument("--bg", action="store_true", help="Run detached in background")
+    p_web.add_argument("--restart", action="store_true", help="Restart background web server")
     p_web.add_argument("--stop", action="store_true", help="Stop background web server")
     p_web.add_argument("--status", action="store_true", help="Check background web server status")
     p_web.add_argument("--stall-sec", type=float, default=300.0)
@@ -2204,6 +2627,7 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             bg=args.bg,
+            restart=args.restart,
             stop=args.stop,
             status=args.status,
             stall_sec=args.stall_sec,
@@ -2232,31 +2656,15 @@ def main(argv: list[str] | None = None) -> int:
             subs = json.loads(args.subs)
             if not isinstance(subs, list):
                 raise ValueError("--subs must be a JSON array")
-            tid = create_or_update_task(
+            tid = init_task(
                 conn,
                 args.task_id,
                 args.title,
+                subs,
                 agent=args.agent,
                 session_id=args.session,
                 cwd=args.cwd,
             )
-            for idx, item in enumerate(subs, start=1):
-                if isinstance(item, str):
-                    upsert_subtask(conn, tid, item, title=item, order=idx)
-                elif isinstance(item, dict):
-                    sid = str(item.get("id") or item.get("sub_id") or f"sub-{idx}")
-                    upsert_subtask(
-                        conn,
-                        tid,
-                        sid,
-                        title=item.get("title") or sid,
-                        total=item.get("total", 100.0),
-                        weight=item.get("weight", 1.0),
-                        unit=item.get("unit", ""),
-                        order=item.get("order", idx),
-                    )
-                else:
-                    raise ValueError("Each item in --subs must be an object or string")
             if args.as_json:
                 print(json.dumps(fetch_task(conn, tid), ensure_ascii=False))
             else:
@@ -2304,11 +2712,16 @@ def main(argv: list[str] | None = None) -> int:
             mark_task_terminal(conn, args.task_id, "failed", sub_id=args.sub_id, msg=args.msg)
             return 0
 
+        if args.cmd == "cancel":
+            mark_task_terminal(conn, args.task_id, "cancelled", sub_id=args.sub_id, msg=args.msg)
+            return 0
+
         if args.cmd == "ls":
             tasks = fetch_tasks(
                 conn,
                 include_archived=args.show_all,
                 agent_filter=args.agent,
+                status_filter=args.status,
                 stall_sec=args.stall_sec,
             )
             if args.as_json:
@@ -2334,6 +2747,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             cnt = archive_tasks(conn, task_id=args.task_id, done_only=args.done)
             print(f"Archived {cnt} task(s).")
+            return 0
+
+        if args.cmd == "unarchive":
+            cnt = unarchive_task(conn, args.task_id)
+            print(f"Unarchived {cnt} task(s).")
             return 0
 
         if args.cmd == "rm":
